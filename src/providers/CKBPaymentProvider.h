@@ -35,6 +35,7 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
+#include "ckb_address.h"  /* shared bech32 parser from ckb-light-esp/ckb_core */
 
 // ── Payment invoice ───────────────────────────────────────────────────────────
 
@@ -104,25 +105,73 @@ public:
     uint8_t  confirmations = 1,
     uint32_t intervalMs    = 5000
   ) {
-    uint32_t start = millis();
-    uint64_t tipBlock = _getTipBlockNumber();
+    uint32_t start     = millis();
+    uint64_t fromBlock = _getTipBlockNumber();
 
     while (millis() - start < timeoutMs) {
-      // Get cells for merchant address (simplified — use indexer in production)
-      // In production: query indexer for live cells at address, check capacity
-      // For now: check tip advancement as a proxy (replace with real indexer query)
-      uint64_t newTip = _getTipBlockNumber();
-      if (newTip > tipBlock + confirmations) {
-        // TODO: implement proper indexer query
-        // return _checkIncomingTx(expectedShannons, tipBlock, newTip);
-      }
       delay(intervalMs);
+      uint64_t toBlock = _getTipBlockNumber();
+      if (toBlock >= fromBlock + confirmations) {
+        if (_checkIncomingCells(expectedShannons, fromBlock, toBlock))
+          return true;
+        fromBlock = toBlock;  // slide window — don't re-scan old blocks
+      }
     }
     return false;
   }
 
 private:
   Config _cfg;
+
+  /**
+   * Query the CKB indexer for cells received at the merchant address
+   * between fromBlock and toBlock with capacity >= expectedShannons.
+   *
+   * Uses the CKB indexer get_cells RPC (available on mainnet.ckb.dev and
+   * any node running ckb-indexer). Parses the CKB full address format
+   * (RFC-0021 bech32m) to extract the lock script inline — no external
+   * address-parsing library needed on embedded.
+   */
+  bool _checkIncomingCells(uint64_t expectedShannons,
+                            uint64_t fromBlock,
+                            uint64_t toBlock) const {
+    ckb_lock_script_t ls = {0};
+    if (!ckb_address_parse(_cfg.address, &ls)) return false;
+
+    char lock_json[256] = {0};
+    if (ckb_lock_script_to_json(&ls, lock_json, sizeof(lock_json)) < 0) return false;
+
+    // get_cells with block_range filter — returns cells created in [from, to]
+    String body =
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_cells\",\"params\":[{"
+      "\"script\":" + lock_json + ","
+      "\"script_type\":\"lock\","
+      "\"filter\":{\"block_range\":[\"0x" + String(fromBlock, 16) +
+                                  "\",\"0x" + String(toBlock,  16) + "\"]}"
+      "},\"asc\",\"0x10\"]}";   // 0x10 = 16 results max
+
+    HTTPClient http;
+    WiFiClientSecure wc;
+    wc.setInsecure();
+    http.begin(wc, _cfg.ckbRPCURL);
+    http.addHeader("Content-Type", "application/json");
+    int code = http.POST(body);
+    String resp = http.getString();
+    http.end();
+
+    if (code != 200) return false;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, resp) != DeserializationError::Ok) return false;
+
+    JsonArray objects = doc["result"]["objects"].as<JsonArray>();
+    for (JsonObject cell : objects) {
+      String cap_hex = cell["output"]["capacity"] | "0x0";
+      uint64_t cap = strtoull(cap_hex.c_str() + 2, nullptr, 16);
+      if (cap >= expectedShannons) return true;
+    }
+    return false;
+  }
 
   uint64_t _getTipBlockNumber() const {
     HTTPClient http;
